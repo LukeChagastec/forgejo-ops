@@ -1,0 +1,55 @@
+name: CD - Release Automática & Build de Containers
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    name: Gerenciar PR de Release, Tag SemVer e Changelog
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Executar Release Please (Forgejo / Gitea API)
+        id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          token: ${{ secrets.FORGEJO_RELEASE_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          forge-type: gitea
+          repo-url: ${{ github.repository }}
+          api-url: ${{ github.api_url }}
+
+  build-and-push-release:
+    name: Build de Produção (Apenas quando nova Tag é gerada)
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout na Tag gerada
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+
+      - name: Validar Suíte Completa antes do Empacotamento
+        working-directory: apps/backend
+        run: go test -short ./...
+
+      - name: Build das Imagens de Produção (Backend & Frontend)
+        env:
+          VERSION_TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          echo "Construindo artefatos de produção para versão ${VERSION_TAG}..."
+          docker build -t tributolens-api:${VERSION_TAG} -t tributolens-api:latest -f apps/backend/Dockerfile apps/backend
+          docker build -t tributolens-web:${VERSION_TAG} -t tributolens-web:latest -f apps/web/Dockerfile apps/web

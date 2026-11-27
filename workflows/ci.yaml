@@ -1,0 +1,117 @@
+name: CI - Testes Automatizados e Validação
+
+on:
+  push:
+    branches:
+      - '**'
+      - '!main'
+  pull_request:
+    branches:
+      - main
+
+env:
+  GO_VERSION: '1.24'
+  NODE_VERSION: '22'
+
+jobs:
+  backend-check-and-test:
+    name: Backend Go (Lint, sqlc, Unit & Race Tests)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:19-alpine
+        env:
+          POSTGRES_USER: tributolens_test
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: tributolens_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tributolens_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: apps/backend/go.sum
+
+      - name: Verificar formatação (gofmt)
+        working-directory: apps/backend
+        run: |
+          if [ -n "$(gofmt -l .)" ]; then
+            echo "Arquivos fora do padrão gofmt:"
+            gofmt -l .
+            exit 1
+          fi
+
+      - name: Validar geração do sqlc
+        working-directory: apps/backend
+        run: |
+          go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest
+          sqlc generate
+          git diff --exit-code internal/repository/
+
+      - name: Executar Migrations de Teste (Goose)
+        working-directory: apps/backend
+        env:
+          GOOSE_DRIVER: postgres
+          GOOSE_DBSTRING: postgres://tributolens_test:test_password@localhost:5432/tributolens_test?sslmode=disable
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@latest
+          goose -dir sql/migrations up
+
+      - name: Rodar Testes Unitários, Integração e Regressão (-race)
+        working-directory: apps/backend
+        env:
+          DATABASE_URL: postgres://tributolens_test:test_password@localhost:5432/tributolens_test?sslmode=disable
+          REDIS_URL: redis://localhost:6379/0
+          APP_ENV: test
+        run: |
+          go test -v -race -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out
+
+  frontend-check-and-test:
+    name: Frontend Next.js (Typecheck, Lint & Unit Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Instalar dependências
+        working-directory: apps/web
+        run: npm ci
+
+      - name: Verificar TypeScript (Typecheck)
+        working-directory: apps/web
+        run: npm run typecheck
+
+      - name: Executar Lint
+        working-directory: apps/web
+        run: npm run lint
+
+      - name: Executar Testes Automatizados
+        working-directory: apps/web
+        run: npm test -- --ci
